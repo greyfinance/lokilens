@@ -580,11 +580,17 @@ func registerTempoTools(s *server.MCPServer, src *tempo.Source, h *mcpHandlers) 
 	h.logger.Info("registered Tempo MCP tools", "count", 4)
 }
 
+// cloudflarePII keeps client IPs (v4 and v6) in Cloudflare results, where they
+// are the subject of WAF and traffic investigations; other PII stays redacted.
+func cloudflarePII(f *safety.PIIFilter) *safety.PIIFilter {
+	return f.Without("ipv4", "ipv6")
+}
+
 func registerCloudflareTools(s *server.MCPServer, src *cloudflare.Source, h *mcpHandlers) {
 	handlers := src.Handlers()
 
 	if h.pii != nil {
-		h.setToolPII("query_cloudflare", h.pii.Without("ipv4"))
+		h.setToolPII("query_cloudflare", cloudflarePII(h.pii))
 	}
 
 	s.AddTool(

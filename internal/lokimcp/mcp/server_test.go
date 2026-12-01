@@ -448,9 +448,9 @@ func TestMcpHandler_ShrinksKnownTypeToValidJSON(t *testing.T) {
 func TestMcpHandler_ToolPIIOverride(t *testing.T) {
 	logger := slog.Default()
 	h := &mcpHandlers{pii: safety.NewPIIFilter(), audit: audit.New(logger), logger: logger}
-	h.setToolPII("query_cloudflare", h.pii.Without("ipv4"))
+	h.setToolPII("query_cloudflare", cloudflarePII(h.pii))
 	handler := h.wrap(func(ctx context.Context, args map[string]any) (any, error) {
-		return map[string]string{"ip": "8.8.8.8", "email": "john@example.com"}, nil
+		return map[string]string{"ip": "8.8.8.8", "ip6": "2001:db8::1", "email": "john@example.com"}, nil
 	})
 	call := func(name string) string {
 		req := mcp.CallToolRequest{}
@@ -463,11 +463,11 @@ func TestMcpHandler_ToolPIIOverride(t *testing.T) {
 	}
 
 	cf := call("query_cloudflare")
-	if !strings.Contains(cf, "8.8.8.8") || strings.Contains(cf, "john@example.com") {
-		t.Errorf("query_cloudflare: want IP kept and email redacted, got %s", cf)
+	if !strings.Contains(cf, "8.8.8.8") || !strings.Contains(cf, "2001:db8::1") || strings.Contains(cf, "john@example.com") {
+		t.Errorf("query_cloudflare: want IPs kept and email redacted, got %s", cf)
 	}
 	other := call("query_logs")
-	if strings.Contains(other, "8.8.8.8") {
-		t.Errorf("query_logs: want IP redacted, got %s", other)
+	if strings.Contains(other, "8.8.8.8") || strings.Contains(other, "2001:db8::1") {
+		t.Errorf("query_logs: want IPs redacted, got %s", other)
 	}
 }

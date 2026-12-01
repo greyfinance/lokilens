@@ -252,3 +252,71 @@ func TestPIIFilter_WithoutKeepsOtherPatterns(t *testing.T) {
 		t.Error("Without must not modify the original filter")
 	}
 }
+
+func TestPIIFilter_IPv6(t *testing.T) {
+	f := NewPIIFilter()
+	cases := []struct {
+		name, in, want string
+	}{
+		// Public addresses: redacted.
+		{"compressed", "client_ip=2001:db8::1 login failed", "client_ip=[REDACTED_IP] login failed"},
+		{"full", "from 2001:0db8:0000:0000:0000:ff00:0042:8329", "from [REDACTED_IP]"},
+		{"uncompressed short groups", "from 2001:db8:0:0:0:0:2:1", "from [REDACTED_IP]"},
+		{"uppercase", "from 2001:DB8::ABCD", "from [REDACTED_IP]"},
+		{"ipv4-mapped", "remote ::ffff:192.0.2.10 closed", "remote [REDACTED_IP] closed"},
+		{"bracketed with port", "dial [2001:db8::5]:443 ok", "dial [REDACTED_IP]:443 ok"},
+		{"url", "GET http://[2001:db8::5]:8080/health", "GET http://[REDACTED_IP]:8080/health"},
+		{"zone id", "peer 2001:db8::7%eth0 up", "peer [REDACTED_IP] up"},
+		{"bracketed zone", "dial [2001:db8::7%25en0]:80", "dial [REDACTED_IP]:80"},
+		{"json field", `{"client_ip":"2001:db8:1::42"}`, `{"client_ip":"[REDACTED_IP]"}`},
+		{"logfmt key colon", "addr:2001:db8::9 refused", "addr:[REDACTED_IP] refused"},
+		{"sentence end", "blocked 2001:db8::9.", "blocked [REDACTED_IP]."},
+		{"trailing colon", "2001:db8::9: connection reset", "[REDACTED_IP]: connection reset"},
+		{"json escaped newline", `line1\n2001:db8::9 next`, `line1\n[REDACTED_IP] next`},
+		{"json unicode escape", `client>2001:db8::9`, `client>[REDACTED_IP]`},
+		{"two addresses", "2001:db8::1 -> 2001:db8::2", "[REDACTED_IP] -> [REDACTED_IP]"},
+
+		// Infrastructure addresses: kept, like private IPv4.
+		{"loopback", "listening on [::1]:8080", "listening on [::1]:8080"},
+		{"unspecified", "listening on [::]:8080", "listening on [::]:8080"},
+		{"unique local", "upstream fd00:10::5 ok", "upstream fd00:10::5 ok"},
+		{"link local", "nd fe80::1%eth0", "nd fe80::1%eth0"},
+		{"mapped private ipv4", "lb ::ffff:10.0.0.5", "lb ::ffff:10.0.0.5"},
+
+		// Not addresses: untouched.
+		{"clock time", "at 12:34:56 retry", "at 12:34:56 retry"},
+		{"clock time millis", "at 12:34:56.789 retry", "at 12:34:56.789 retry"},
+		{"rfc3339", "ts=2026-12-01T15:10:09Z", "ts=2026-12-01T15:10:09Z"},
+		{"mac", "hw 00:1a:2b:3c:4d:5e", "hw 00:1a:2b:3c:4d:5e"},
+		{"eui-64", "hw 00:1a:2b:ff:fe:3c:4d:5e", "hw 00:1a:2b:ff:fe:3c:4d:5e"},
+		{"go file line", "logger.go:47 main.go:123 +0x1a5", "logger.go:47 main.go:123 +0x1a5"},
+		{"cpp scope", "std::string a::b", "std::string a::b"},
+		{"hex word scope", "cafe::babe", "cafe::babe"},
+		{"uuid", "id 123e4567-e89b-12d3-a456-426614174000", "id 123e4567-e89b-12d3-a456-426614174000"},
+		{"sha256", "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"},
+		{"cert fingerprint", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"},
+		{"host port", "localhost:8080 and 8080:80", "localhost:8080 and 8080:80"},
+		{"ratio", "1:2:3 split", "1:2:3 split"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := f.Redact(tc.in); got != tc.want {
+				t.Errorf("Redact(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPIIFilter_IPv6_CountedOnce(t *testing.T) {
+	_, count := NewPIIFilter().RedactWithCount("from 2001:db8::1 and ::ffff:192.0.2.1")
+	if count != 1 {
+		t.Errorf("expected 1 pattern type (ipv6), got %d", count)
+	}
+}
+
+func TestPIIFilter_WithoutIPv6(t *testing.T) {
+	in := "client 2001:db8::1"
+	if got := NewPIIFilter().Without("ipv4", "ipv6").Redact(in); got != in {
+		t.Errorf("Without(ipv4, ipv6) should keep IPv6, got %q", got)
+	}
+}
