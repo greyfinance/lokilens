@@ -215,6 +215,10 @@ var ipv6Candidate = regexp.MustCompile(`[0-9A-Fa-f.:]*:[0-9A-Fa-f.:]*:[0-9A-Fa-f
 // and byte dumps). Clock times (12:34:56), MACs (00:1a:2b:3c:4d:5e), file:line
 // (main.go:47), UUIDs and hashes do not parse as IPv6.
 func redactIPv6(text string) string {
+	return redactIPv6Encoded(redactIPv6Plain(text))
+}
+
+func redactIPv6Plain(text string) string {
 	if strings.Count(text, ":") < 2 {
 		return text
 	}
@@ -451,4 +455,65 @@ func isHex4(s string) bool {
 		}
 	}
 	return len(s) == 4
+}
+
+// ipv6EncodedCandidate finds runs with at least two URL-encoded colons
+// ("2001%3Adb8%3A%3A1"), as in query strings and encoded log fields.
+var ipv6EncodedCandidate = regexp.MustCompile(`[0-9A-Fa-f.]*(?:%3[Aa][0-9A-Fa-f.]*){2,}`)
+
+var colonDecoder = strings.NewReplacer("%3A", ":", "%3a", ":")
+
+// redactIPv6Encoded redacts public IPv6 addresses whose colons are
+// URL-encoded as %3A, with the same keep rules as plain IPv6.
+func redactIPv6Encoded(text string) string {
+	if !strings.Contains(text, "%3A") && !strings.Contains(text, "%3a") {
+		return text
+	}
+	locs := ipv6EncodedCandidate.FindAllStringIndex(text, -1)
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		sep := false
+		switch {
+		case start > 0 && text[start-1] == '%' && end-start > 2 && strings.EqualFold(text[start:start+2], "5B"):
+			start += 2 // %5B: URL-encoded "["
+			sep = true
+		case isJSONEscape(text, start):
+			start++
+			sep = true
+		}
+		// One leading encoded colon is a separator ("ip%3A2001%3Adb8..."),
+		// two may start an address.
+		if hasEncodedColon(text[start:end]) && !hasEncodedColon(text[start+3:end]) {
+			start += 3
+			sep = true
+		}
+		for end > start && text[end-1] == '.' {
+			end--
+		}
+		if !sep && isWordByte(text, start-1) && !isJSONEscape(text, start-1) || isWordByte(text, end) {
+			continue
+		}
+		addr, ok := parseIPv6(colonDecoder.Replace(text[start:end]))
+		if !ok && end-start > 3 && hasEncodedColon(text[end-3:end]) && (end-start < 6 || !hasEncodedColon(text[end-6:end-3])) {
+			end -= 3 // trailing separator colon
+			addr, ok = parseIPv6(colonDecoder.Replace(text[start:end]))
+		}
+		if !ok || keepIPv6(addr) {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteString("[REDACTED_IP]")
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func hasEncodedColon(s string) bool {
+	return len(s) >= 3 && s[0] == '%' && s[1] == '3' && (s[2] == 'A' || s[2] == 'a')
 }
