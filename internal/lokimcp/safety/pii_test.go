@@ -274,7 +274,14 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"sentence end", "blocked 2001:db8::9.", "blocked [REDACTED_IP]."},
 		{"trailing colon", "2001:db8::9: connection reset", "[REDACTED_IP]: connection reset"},
 		{"json escaped newline", `line1\n2001:db8::9 next`, `line1\n[REDACTED_IP] next`},
-		{"json unicode escape", `client>2001:db8::9`, `client>[REDACTED_IP]`},
+		{"json unicode escape", `client\u003e2001:db8::9`, `client\u003e[REDACTED_IP]`},
+		{"json unicode escape sharing hex", `a\u00262001:db8::9`, `a\u0026[REDACTED_IP]`},
+		{"url-encoded brackets", "ip=%5B2001:db8::1%5D:443", "ip=%5B[REDACTED_IP]%5D:443"},
+		{"url-encoded brackets lowercase", "ip=%5b2001:db8::1%5d", "ip=%5b[REDACTED_IP]%5d"},
+		{"url-encoded brackets zone", "%5B2001:db8::1%25en0%5D", "%5B[REDACTED_IP]%5D"},
+		{"java addr:port", "/2001:db8:0:0:0:0:0:1:443 closed", "/[REDACTED_IP]:443 closed"},
+		{"full form with port", "2001:0db8:85a3:0000:0000:8a2e:0370:7334:8080", "[REDACTED_IP]:8080"},
+		{"nat64 embedded ipv4", "64:ff9b::192.0.2.1", "[REDACTED_IP]"},
 		{"two addresses", "2001:db8::1 -> 2001:db8::2", "[REDACTED_IP] -> [REDACTED_IP]"},
 
 		// Infrastructure addresses: kept, like private IPv4.
@@ -339,6 +346,15 @@ func TestPIIFilter_IPBoundaries(t *testing.T) {
 		{"ipv6 after \\t", `ip\t2001:db8::9`, `ip\t[REDACTED_IP]`},
 		{"ipv6 after quote", `"client_ip":"2001:db8::9"`, `"client_ip":"[REDACTED_IP]"`},
 		{"ipv6 after equals", `client_ip=2001:db8::9`, `client_ip=[REDACTED_IP]`},
+		// Go 1.22+ encoding/json writes \b and \f; both letters are hex digits.
+		{"ipv4 after \\f", `x\f203.0.113.5`, `x\f[REDACTED_IP]`},
+		{"ipv4 after \\b", `x\b203.0.113.5`, `x\b[REDACTED_IP]`},
+		{"ipv6 after \\f", `x\f2001:db8::9`, `x\f[REDACTED_IP]`},
+		{"ipv6 after \\b", `x\b2001:db8::9`, `x\b[REDACTED_IP]`},
+		{"link local after escaped backslash", `x\\fe80::1`, `x\\fe80::1`},
+		// A candidate glued to a word must not hide an address after its first dot.
+		{"ipv4 after dotted word", `x1.203.0.113.5`, `x1.[REDACTED_IP]`},
+		{"ipv4 after long number", `9999.192.0.2.1`, `9999.[REDACTED_IP]`},
 
 		// Still kept / still not addresses.
 		{"private ipv4 after \\n", `x\n10.0.0.5`, `x\n10.0.0.5`},
@@ -360,13 +376,13 @@ func TestPIIFilter_IPBoundaries(t *testing.T) {
 
 // A multi-line gateway log line as it appears inside a JSON tool result.
 func TestPIIFilter_JSONEscapedLogLine(t *testing.T) {
-	line := "level=warn msg=\"login failed\"\n\tclient_ip=192.0.2.7\n\tclient_ip6=2001:db8::7\n\tlb=10.0.3.4 <-192.0.2.8\n192.0.2.9 via proxy"
+	line := "level=warn msg=\"login failed\"\f192.0.2.6\b2001:db8::6\n\tclient_ip=192.0.2.7\n\tclient_ip6=2001:db8::7\n\tlb=10.0.3.4 <-192.0.2.8\n192.0.2.9 via proxy"
 	data, err := json.Marshal(map[string]string{"line": line})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := NewPIIFilter().Redact(string(data))
-	for _, ip := range []string{"192.0.2.7", "192.0.2.8", "192.0.2.9", "2001:db8::7"} {
+	for _, ip := range []string{"192.0.2.6", "2001:db8::6", "192.0.2.7", "192.0.2.8", "192.0.2.9", "2001:db8::7"} {
 		if strings.Contains(got, ip) {
 			t.Errorf("public IP %s not redacted in %s", ip, got)
 		}

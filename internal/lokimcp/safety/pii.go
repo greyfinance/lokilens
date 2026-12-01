@@ -247,6 +247,21 @@ func redactIPv6(text string) string {
 
 // matchIPv6 narrows a candidate run to the public IPv6 address it holds, if any.
 func matchIPv6(text string, start, end int) (int, int, bool) {
+	// A JSON \b or \f escape (Go's encoder emits both) or a URL-encoded "["
+	// (%5B) glues hex letters to the front of the candidate. Both are
+	// separators, so the left-boundary check is already satisfied.
+	urlBracket := start > 0 && text[start-1] == '%' && end-start > 2 && strings.EqualFold(text[start:start+2], "5B")
+	escaped := isJSONEscape(text, start)
+	switch {
+	case escaped:
+		start++
+	case urlBracket:
+		start += 2
+		// The zone pattern swallows a closing "%5D"; keep it out of the match.
+		if end-start > 3 && strings.EqualFold(text[end-3:end], "%5D") {
+			end -= 3
+		}
+	}
 	// A single leading colon is a separator ("addr:2001:db8::1"), not part of
 	// the address; "::" may start one.
 	if strings.HasPrefix(text[start:end], ":") && !strings.HasPrefix(text[start:end], "::") {
@@ -256,7 +271,10 @@ func matchIPv6(text string, start, end int) (int, int, bool) {
 	for end > start && text[end-1] == '.' {
 		end--
 	}
-	start, leftOK := leftBoundary(text, start, end)
+	leftOK := true
+	if !escaped && !urlBracket {
+		start, leftOK = leftBoundary(text, start, end)
+	}
 	if !leftOK || isWordByte(text, end) {
 		return 0, 0, false
 	}
@@ -265,6 +283,15 @@ func matchIPv6(text string, start, end int) (int, int, bool) {
 		// "2001:db8::1: connection reset" — drop the separator colon.
 		end--
 		addr, ok = parseIPv6(text[start:end])
+	}
+	if !ok {
+		// Unbracketed "addr:port", as Java's InetSocketAddress prints it
+		// ("2001:db8:0:0:0:0:0:1:443"): drop a trailing decimal port.
+		if i := strings.LastIndexByte(text[start:end], ':'); i > 0 && isPort(text[start+i+1:end]) {
+			if a, ok2 := parseIPv6(text[start : start+i]); ok2 {
+				addr, ok, end = a, true, start+i
+			}
+		}
 	}
 	if !ok || keepIPv6(addr) {
 		return 0, 0, false
@@ -323,16 +350,36 @@ func isWordByte(text string, i int) bool {
 	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-// isJSONEscape reports whether text[i] is the letter of a \n, \r or \t escape.
+// isJSONEscape reports whether text[i] is the letter of a \n, \r, \t, \b or
+// \f escape: an odd run of backslashes precedes it ("\\n" is a literal
+// backslash followed by n).
 func isJSONEscape(text string, i int) bool {
-	if i < 1 || text[i-1] != '\\' {
+	if i < 1 || i >= len(text) {
 		return false
 	}
 	switch text[i] {
-	case 'n', 'r', 't':
-		return true
+	case 'n', 'r', 't', 'b', 'f':
+	default:
+		return false
 	}
-	return false
+	n := 0
+	for j := i - 1; j >= 0 && text[j] == '\\'; j-- {
+		n++
+	}
+	return n%2 == 1
+}
+
+// isPort reports 1-5 decimal digits.
+func isPort(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ipv4Candidate finds dotted quads. Boundaries are checked in code rather than
@@ -344,16 +391,23 @@ var ipv4Candidate = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`)
 // 0-255 without leading zeros (netip), and the address must not be part of a
 // longer word or number, so version strings like 1.22.3 and IDs stay intact.
 func redactIPv4(text string) string {
-	locs := ipv4Candidate.FindAllStringIndex(text, -1)
-	if locs == nil {
-		return text
-	}
 	var b strings.Builder
 	last := 0
-	for _, loc := range locs {
-		start, ok := leftBoundary(text, loc[0], loc[1])
-		end := loc[1]
-		if !ok || isWordByte(text, end) {
+	for pos := 0; pos < len(text); {
+		loc := ipv4Candidate.FindStringIndex(text[pos:])
+		if loc == nil {
+			break
+		}
+		cs, end := pos+loc[0], pos+loc[1]
+		start, ok := leftBoundary(text, cs, end)
+		if !ok {
+			// "x1.203.0.113.5": the candidate is glued to a word, but an
+			// address may still start after its first dot.
+			pos = cs + strings.IndexByte(text[cs:end], '.') + 1
+			continue
+		}
+		pos = end
+		if isWordByte(text, end) {
 			continue
 		}
 		addr, err := netip.ParseAddr(text[start:end])
