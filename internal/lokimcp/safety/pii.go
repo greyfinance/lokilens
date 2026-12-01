@@ -89,13 +89,11 @@ func NewPIIFilter() *PIIFilter {
 				filter:  func(match string) bool { return !luhnValid(match) },
 			},
 			{
-				name: "ipv4",
-				// Match all IPv4 addresses, but the filter preserves private/internal ranges
-				// (10.x, 172.16-31.x, 192.168.x, 127.x) because they are infrastructure
-				// addresses essential for debugging, not customer PII.
-				re:      regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b`),
-				replace: "[REDACTED_IP]",
-				filter:  isPrivateIP,
+				// Public IPv4 addresses. Private/internal ranges (10.x, 172.16-31.x,
+				// 192.168.x, 127.x) are kept: they are infrastructure addresses
+				// essential for debugging, not customer PII.
+				name:   "ipv4",
+				redact: redactIPv4,
 			},
 			{
 				name:    "jwt",
@@ -258,13 +256,7 @@ func matchIPv6(text string, start, end int) (int, int, bool) {
 	for end > start && text[end-1] == '.' {
 		end--
 	}
-	// Redaction runs on JSON-encoded tool results, so a log line's "\n" or a
-	// "\u003e" escape can sit directly before the address.
-	leftOK := !isWordByte(text, start-1) || isJSONEscape(text, start-1)
-	if start >= 2 && text[start-2:start] == "\\u" && end-start > 4 {
-		start += 4
-		leftOK = true
-	}
+	start, leftOK := leftBoundary(text, start, end)
 	if !leftOK || isWordByte(text, end) {
 		return 0, 0, false
 	}
@@ -341,4 +333,68 @@ func isJSONEscape(text string, i int) bool {
 		return true
 	}
 	return false
+}
+
+// ipv4Candidate finds dotted quads. Boundaries are checked in code rather than
+// with \b because redaction runs on JSON-encoded text, where an escape such as
+// \n or \u003e glues a word character to the address and defeats \b.
+var ipv4Candidate = regexp.MustCompile(`\d{1,3}(?:\.\d{1,3}){3}`)
+
+// redactIPv4 replaces public IPv4 addresses with [REDACTED_IP]. Octets must be
+// 0-255 without leading zeros (netip), and the address must not be part of a
+// longer word or number, so version strings like 1.22.3 and IDs stay intact.
+func redactIPv4(text string) string {
+	locs := ipv4Candidate.FindAllStringIndex(text, -1)
+	if locs == nil {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, ok := leftBoundary(text, loc[0], loc[1])
+		end := loc[1]
+		if !ok || isWordByte(text, end) {
+			continue
+		}
+		addr, err := netip.ParseAddr(text[start:end])
+		if err != nil || !addr.Is4() || isPrivateIP(addr.String()) {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteString("[REDACTED_IP]")
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// leftBoundary checks that an address candidate starting at text[start] is not
+// the tail of a longer word. Redaction runs on JSON-encoded tool results, so a
+// \n, \r or \t escape, or a \uXXXX escape (which may overlap the start of
+// the candidate, since its hex digits look like address characters), counts as
+// a separator. It returns the start of the address proper.
+func leftBoundary(text string, start, end int) (int, bool) {
+	for p := start - 6; p <= start-2; p++ {
+		if p < 0 || p+6 > end || text[p] != '\\' || text[p+1] != 'u' || !isHex4(text[p+2:p+6]) {
+			continue
+		}
+		if p+6 > start {
+			start = p + 6
+		}
+		return start, true
+	}
+	return start, !isWordByte(text, start-1) || isJSONEscape(text, start-1)
+}
+
+func isHex4(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return len(s) == 4
 }

@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -318,5 +319,62 @@ func TestPIIFilter_WithoutIPv6(t *testing.T) {
 	in := "client 2001:db8::1"
 	if got := NewPIIFilter().Without("ipv4", "ipv6").Redact(in); got != in {
 		t.Errorf("Without(ipv4, ipv6) should keep IPv6, got %q", got)
+	}
+}
+
+// Redaction runs on JSON-encoded tool results, so escapes like \n and \t sit
+// directly against the address and must count as separators.
+func TestPIIFilter_IPBoundaries(t *testing.T) {
+	f := NewPIIFilter()
+	cases := []struct {
+		name, in, want string
+	}{
+		{"ipv4 after \\n", `line1\n203.0.113.5 next`, `line1\n[REDACTED_IP] next`},
+		{"ipv4 after \\t", `ip\t192.0.2.7`, `ip\t[REDACTED_IP]`},
+		{"ipv4 after \\r", `x\r192.0.2.7`, `x\r[REDACTED_IP]`},
+		{"ipv4 after quote", `"client_ip":"192.0.2.7"`, `"client_ip":"[REDACTED_IP]"`},
+		{"ipv4 after equals", `client_ip=192.0.2.7`, `client_ip=[REDACTED_IP]`},
+		{"ipv4 after \\u003e", `client\u003e192.0.2.7`, `client\u003e[REDACTED_IP]`},
+		{"ipv4 after \\u0026 sharing a digit", `a\u00261.1.1.1`, `a\u0026[REDACTED_IP]`},
+		{"ipv6 after \\t", `ip\t2001:db8::9`, `ip\t[REDACTED_IP]`},
+		{"ipv6 after quote", `"client_ip":"2001:db8::9"`, `"client_ip":"[REDACTED_IP]"`},
+		{"ipv6 after equals", `client_ip=2001:db8::9`, `client_ip=[REDACTED_IP]`},
+
+		// Still kept / still not addresses.
+		{"private ipv4 after \\n", `x\n10.0.0.5`, `x\n10.0.0.5`},
+		{"ipv4 glued to word", `abc192.0.2.7`, `abc192.0.2.7`},
+		{"ipv4 glued to digits", `1234.0.2.7`, `1234.0.2.7`},
+		{"ipv4 followed by word", `192.0.2.7abc`, `192.0.2.7abc`},
+		{"ipv4 leading zero octet", `192.0.2.07`, `192.0.2.07`},
+		{"ipv4 octet over 255", `192.0.2.256`, `192.0.2.256`},
+		{"literal backslash-n word", `\\nope 192.0.2.7`, `\\nope [REDACTED_IP]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := f.Redact(tc.in); got != tc.want {
+				t.Errorf("Redact(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A multi-line gateway log line as it appears inside a JSON tool result.
+func TestPIIFilter_JSONEscapedLogLine(t *testing.T) {
+	line := "level=warn msg=\"login failed\"\n\tclient_ip=192.0.2.7\n\tclient_ip6=2001:db8::7\n\tlb=10.0.3.4 <-192.0.2.8\n192.0.2.9 via proxy"
+	data, err := json.Marshal(map[string]string{"line": line})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := NewPIIFilter().Redact(string(data))
+	for _, ip := range []string{"192.0.2.7", "192.0.2.8", "192.0.2.9", "2001:db8::7"} {
+		if strings.Contains(got, ip) {
+			t.Errorf("public IP %s not redacted in %s", ip, got)
+		}
+	}
+	if !strings.Contains(got, "10.0.3.4") {
+		t.Errorf("private IP should be kept in %s", got)
+	}
+	if !json.Valid([]byte(got)) {
+		t.Errorf("redacted result is not valid JSON: %s", got)
 	}
 }
