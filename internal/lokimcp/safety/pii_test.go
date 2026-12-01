@@ -293,6 +293,21 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"full form with port", "2001:0db8:85a3:0000:0000:8a2e:0370:7334:8080", "[REDACTED_IP]:8080"},
 		{"nat64 embedded ipv4", "64:ff9b::192.0.2.1", "[REDACTED_IP]"},
 		{"two addresses", "2001:db8::1 -> 2001:db8::2", "[REDACTED_IP] -> [REDACTED_IP]"},
+		// A key ending in hex letters is glued to the address by its colon.
+		{"key ending in hex", "src:2001:db8::1 x", "src:[REDACTED_IP] x"},
+		{"key ending in hex, long", "remote:2001:db8::1 forwarded:2001:db8::2", "remote:[REDACTED_IP] forwarded:[REDACTED_IP]"},
+		{"all-hex key, full form", "added:2001:db8:0:0:0:0:0:1", "added:[REDACTED_IP]"},
+		{"url-encoded key ending in hex", "src%3A2001%3Adb8%3A%3A1", "src%3A[REDACTED_IP]"},
+		{"key colon before ::", "peer:::ffff:192.0.2.10 x", "peer:[REDACTED_IP] x"},
+		{"tcpdump addr.port", "IP6 2001:db8::1.443 > 2001:db8::2.51234: Flags", "IP6 [REDACTED_IP].443 > [REDACTED_IP].51234: Flags"},
+		// Percent-escapes end in hex digits but are separators.
+		{"after %3D", "u=%3Fip%3D2001:db8::1", "u=%3Fip%3D[REDACTED_IP]"},
+		{"after %3D, encoded colons", "u=%3Fip%3D2001%3Adb8%3A%3A1%26x%3D1", "u=%3Fip%3D[REDACTED_IP]%26x%3D1"},
+		{"after %20, encoded colons", "from%202001%3Adb8%3A%3A1", "from%20[REDACTED_IP]"},
+		{"url-encoded json", "%22ip%22%3A%222001%3Adb8%3A%3A1%22", "%22ip%22%3A%22[REDACTED_IP]%22"},
+		{"mixed plain and encoded colons", "ip=2001%3Adb8::1", "ip=[REDACTED_IP]"},
+		{"encoded after \\u003c", `\u003c2001%3Adb8%3A%3A1\u003e`, `\u003c[REDACTED_IP]\u003e`},
+		{"encoded after \\b", `x\b2001%3Adb8%3A%3A1`, `x\b[REDACTED_IP]`},
 
 		// Infrastructure addresses: kept, like private IPv4.
 		{"loopback", "listening on [::1]:8080", "listening on [::1]:8080"},
@@ -300,6 +315,11 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"unique local", "upstream fd00:10::5 ok", "upstream fd00:10::5 ok"},
 		{"link local", "nd fe80::1%eth0", "nd fe80::1%eth0"},
 		{"mapped private ipv4", "lb ::ffff:10.0.0.5", "lb ::ffff:10.0.0.5"},
+		// A kept address is never re-split into "label:" plus a public tail.
+		{"unique local, many groups", "upstream fd00:10:2:3::5 ok", "upstream fd00:10:2:3::5 ok"},
+		{"unique local after hex key", "src:fd00:10:2:3::5", "src:fd00:10:2:3::5"},
+		{"unique local with port", "fd00:1:2:3:4:5:6:7:8080", "fd00:1:2:3:4:5:6:7:8080"},
+		{"url-encoded ula after key", "src%3Afd00%3A10%3A%3A5", "src%3Afd00%3A10%3A%3A5"},
 
 		// Not addresses: untouched.
 		{"clock time", "at 12:34:56 retry", "at 12:34:56 retry"},
@@ -315,6 +335,9 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"cert fingerprint", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"},
 		{"host port", "localhost:8080 and 8080:80", "localhost:8080 and 8080:80"},
 		{"ratio", "1:2:3 split", "1:2:3 split"},
+		{"long fingerprint", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01"},
+		{"hex key and clock", "feed:12:34:56", "feed:12:34:56"},
+		{"url-encoded clock after key", "time%3D10%3A20%3A30", "time%3D10%3A20%3A30"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,6 +388,16 @@ func TestPIIFilter_IPBoundaries(t *testing.T) {
 		// A candidate glued to a word must not hide an address after its first dot.
 		{"ipv4 after dotted word", `x1.203.0.113.5`, `x1.[REDACTED_IP]`},
 		{"ipv4 after long number", `9999.192.0.2.1`, `9999.[REDACTED_IP]`},
+		// main redacted these: a bad first octet must not hide the address.
+		{"ipv4 after octet over 255", `999.203.0.113.5`, `999.[REDACTED_IP]`},
+		{"ipv4 after 256", `256.8.8.8.8`, `256.[REDACTED_IP]`},
+		// Percent-escapes end in hex digits but are separators.
+		{"ipv4 after %3D", `u=%3Fip%3D203.0.113.5%26x`, `u=%3Fip%3D[REDACTED_IP]%26x`},
+		{"ipv4 after %22", `%22203.0.113.5%22`, `%22[REDACTED_IP]%22`},
+		{"ipv4 after %20", `from%208.8.8.8`, `from%20[REDACTED_IP]`},
+		{"ipv4 in encoded url", `https%3A%2F%2F203.0.113.5%3A8443`, `https%3A%2F%2F[REDACTED_IP]%3A8443`},
+		{"ipv4 after literal percent", `50%50.8.8.8`, `50%[REDACTED_IP]`},
+		{"private ipv4 after %20", `%2010.0.0.1 %20192.168.1.1`, `%2010.0.0.1 %20192.168.1.1`},
 
 		// Still kept / still not addresses.
 		{"private ipv4 after \\n", `x\n10.0.0.5`, `x\n10.0.0.5`},

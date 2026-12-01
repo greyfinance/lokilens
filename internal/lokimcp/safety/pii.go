@@ -215,7 +215,8 @@ var ipv6Candidate = regexp.MustCompile(`[0-9A-Fa-f.:]*:[0-9A-Fa-f.:]*:[0-9A-Fa-f
 // and byte dumps). Clock times (12:34:56), MACs (00:1a:2b:3c:4d:5e), file:line
 // (main.go:47), UUIDs and hashes do not parse as IPv6.
 func redactIPv6(text string) string {
-	return redactIPv6Encoded(redactIPv6Plain(text))
+	// Encoded first, so a mixed form ("2001%3Adb8::1") is seen whole.
+	return redactIPv6Plain(redactIPv6Encoded(text))
 }
 
 func redactIPv6Plain(text string) string {
@@ -249,38 +250,66 @@ func redactIPv6Plain(text string) string {
 	return b.String()
 }
 
+// ipv6Verdict is what matchIPv6At found in a candidate.
+type ipv6Verdict int
+
+const (
+	ipv6None   ipv6Verdict = iota // not an address
+	ipv6Keep                      // an infrastructure address: leave it alone
+	ipv6Redact                    // a public address
+)
+
+// maxLabelSkips bounds how many "label:" prefixes matchIPv6 tries to drop, so
+// a long colon-separated run (a fingerprint, a byte dump) stays linear.
+const maxLabelSkips = 8
+
 // matchIPv6 narrows a candidate run to the public IPv6 address it holds, if any.
 func matchIPv6(text string, start, end int) (int, int, bool) {
-	// A JSON \b or \f escape (Go's encoder emits both) or a URL-encoded "["
-	// (%5B) glues hex letters to the front of the candidate. Both are
-	// separators, so the left-boundary check is already satisfied.
-	urlBracket := start > 0 && text[start-1] == '%' && end-start > 2 && strings.EqualFold(text[start:start+2], "5B")
-	escaped := isJSONEscape(text, start)
-	switch {
-	case escaped:
-		start++
-	case urlBracket:
-		start += 2
-		// The zone pattern swallows a closing "%5D"; keep it out of the match.
-		if end-start > 3 && strings.EqualFold(text[end-3:end], "%5D") {
-			end -= 3
+	s, e, v := matchIPv6At(text, start, end, false)
+	// "src:2001:db8::1", "added:2001:db8:0:0:0:0:0:1": a key that ends in hex
+	// letters is glued to the address by its colon. Retry after each single
+	// colon; an address that was recognised and kept is never re-split.
+	for i, tries := start+1, 0; v == ipv6None && i < end-1 && tries < maxLabelSkips; i++ {
+		if text[i] != ':' || text[i-1] == ':' || text[i+1] == ':' {
+			continue
 		}
+		tries++
+		s, e, v = matchIPv6At(text, i+1, end, true)
 	}
-	// A single leading colon is a separator ("addr:2001:db8::1"), not part of
-	// the address; "::" may start one.
-	if strings.HasPrefix(text[start:end], ":") && !strings.HasPrefix(text[start:end], "::") {
+	return s, e, v == ipv6Redact
+}
+
+// matchIPv6At checks text[start:end] for one address starting at (or just
+// after a separator at) start. sep means the caller already knows a separator
+// precedes start.
+func matchIPv6At(text string, start, end int, sep bool) (int, int, ipv6Verdict) {
+	// A JSON \b or \f escape (Go's encoder emits both) glues a hex letter to
+	// the front of the candidate; the escape is a separator.
+	if !sep && isJSONEscape(text, start) {
+		start++
+		sep = true
+	}
+	// The zone pattern swallows a URL-encoded "]" (%5D); keep it out of the match.
+	if end-start > 3 && strings.EqualFold(text[end-3:end], "%5D") {
+		end -= 3
+	}
+	// A single leading colon is a separator ("addr:2001:db8::1", "addr:::1"),
+	// not part of the address; "::" may start one.
+	if c := text[start:end]; strings.HasPrefix(c, ":") && (!strings.HasPrefix(c, "::") || strings.HasPrefix(c, ":::")) {
 		start++
 	}
 	// A trailing full stop ends a sentence; an address never ends with ".".
 	for end > start && text[end-1] == '.' {
 		end--
 	}
-	leftOK := true
-	if !escaped && !urlBracket {
-		start, leftOK = leftBoundary(text, start, end)
+	if !sep {
+		var ok bool
+		if start, ok = leftBoundary(text, start, end); !ok {
+			return 0, 0, ipv6None
+		}
 	}
-	if !leftOK || isWordByte(text, end) {
-		return 0, 0, false
+	if isWordByte(text, end) {
+		return 0, 0, ipv6None
 	}
 	addr, ok := parseIPv6(text[start:end])
 	if !ok && strings.HasSuffix(text[start:end], ":") && !strings.HasSuffix(text[start:end], "::") {
@@ -290,17 +319,21 @@ func matchIPv6(text string, start, end int) (int, int, bool) {
 	}
 	if !ok {
 		// Unbracketed "addr:port", as Java's InetSocketAddress prints it
-		// ("2001:db8:0:0:0:0:0:1:443"): drop a trailing decimal port.
-		if i := strings.LastIndexByte(text[start:end], ':'); i > 0 && isPort(text[start+i+1:end]) {
+		// ("2001:db8:0:0:0:0:0:1:443"), or "addr.port" as tcpdump does
+		// ("2001:db8::1.443"): drop a trailing decimal port.
+		if i := strings.LastIndexAny(text[start:end], ":."); i > 0 && isPort(text[start+i+1:end]) {
 			if a, ok2 := parseIPv6(text[start : start+i]); ok2 {
 				addr, ok, end = a, true, start+i
 			}
 		}
 	}
-	if !ok || keepIPv6(addr) {
-		return 0, 0, false
+	switch {
+	case !ok:
+		return 0, 0, ipv6None
+	case keepIPv6(addr):
+		return start, end, ipv6Keep
 	}
-	return start, end, true
+	return start, end, ipv6Redact
 }
 
 func parseIPv6(s string) (netip.Addr, bool) {
@@ -403,19 +436,25 @@ func redactIPv4(text string) string {
 			break
 		}
 		cs, end := pos+loc[0], pos+loc[1]
+		// If the candidate is not an address ("x1.203.0.113.5" is glued to a
+		// word, "999.203.0.113.5" has a bad octet), one may still start
+		// after its first dot.
+		pos = cs + strings.IndexByte(text[cs:end], '.') + 1
 		start, ok := leftBoundary(text, cs, end)
-		if !ok {
-			// "x1.203.0.113.5": the candidate is glued to a word, but an
-			// address may still start after its first dot.
-			pos = cs + strings.IndexByte(text[cs:end], '.') + 1
-			continue
-		}
-		pos = end
-		if isWordByte(text, end) {
+		if !ok || isWordByte(text, end) {
 			continue
 		}
 		addr, err := netip.ParseAddr(text[start:end])
-		if err != nil || !addr.Is4() || isPrivateIP(addr.String()) {
+		if err != nil && start != cs && text[cs-1] == '%' {
+			// "50%25.0.113.5": the "%" was literal, not a percent-escape.
+			start = cs
+			addr, err = netip.ParseAddr(text[start:end])
+		}
+		if err != nil || !addr.Is4() {
+			continue
+		}
+		pos = end
+		if isPrivateIP(addr.String()) {
 			continue
 		}
 		b.WriteString(text[last:start])
@@ -430,79 +469,74 @@ func redactIPv4(text string) string {
 }
 
 // leftBoundary checks that an address candidate starting at text[start] is not
-// the tail of a longer word. Redaction runs on JSON-encoded tool results, so a
-// \n, \r or \t escape, or a \uXXXX escape (which may overlap the start of
-// the candidate, since its hex digits look like address characters), counts as
-// a separator. It returns the start of the address proper.
+// the tail of a longer word. Redaction runs on JSON-encoded tool results, and
+// logged URLs are often percent-encoded, so these count as separators even
+// though they end in word characters: a \n, \r, \t, \b or \f escape, a
+// \uXXXX escape and a %XX escape ("ip%3D203.0.113.5"). The last two may
+// overlap the start of the candidate, since their hex digits look like
+// address characters. It returns the start of the address proper.
 func leftBoundary(text string, start, end int) (int, bool) {
 	for p := start - 6; p <= start-2; p++ {
 		if p < 0 || p+6 > end || text[p] != '\\' || text[p+1] != 'u' || !isHex4(text[p+2:p+6]) {
 			continue
 		}
-		if p+6 > start {
-			start = p + 6
+		return max(start, p+6), true
+	}
+	for p := start - 3; p <= start-1; p++ {
+		if p < 0 || p+3 >= end || text[p] != '%' || !isHexByte(text[p+1]) || !isHexByte(text[p+2]) {
+			continue
 		}
-		return start, true
+		return max(start, p+3), true
 	}
 	return start, !isWordByte(text, start-1) || isJSONEscape(text, start-1)
 }
 
+func isHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
 func isHex4(s string) bool {
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+		if !isHexByte(s[i]) {
 			return false
 		}
 	}
 	return len(s) == 4
 }
 
-// ipv6EncodedCandidate finds runs with at least two URL-encoded colons
-// ("2001%3Adb8%3A%3A1"), as in query strings and encoded log fields.
-var ipv6EncodedCandidate = regexp.MustCompile(`[0-9A-Fa-f.]*(?:%3[Aa][0-9A-Fa-f.]*){2,}`)
+// ipv6EncodedCandidate finds address-like runs with at least one URL-encoded
+// colon ("2001%3Adb8%3A%3A1"), as in query strings and encoded log fields.
+var ipv6EncodedCandidate = regexp.MustCompile(`[0-9A-Fa-f.:]*(?:%3[Aa][0-9A-Fa-f.:]*)+`)
 
 var colonDecoder = strings.NewReplacer("%3A", ":", "%3a", ":")
 
+// encodedContext is how far left of a candidate leftBoundary looks.
+const encodedContext = 6
+
 // redactIPv6Encoded redacts public IPv6 addresses whose colons are
-// URL-encoded as %3A, with the same keep rules as plain IPv6.
+// URL-encoded as %3A. Each candidate is decoded together with the few bytes
+// around it and handed to matchIPv6, so the rules are those of plain IPv6.
 func redactIPv6Encoded(text string) string {
 	if !strings.Contains(text, "%3A") && !strings.Contains(text, "%3a") {
 		return text
 	}
-	locs := ipv6EncodedCandidate.FindAllStringIndex(text, -1)
 	var b strings.Builder
 	last := 0
-	for _, loc := range locs {
-		start, end := loc[0], loc[1]
-		sep := false
-		switch {
-		case start > 0 && text[start-1] == '%' && end-start > 2 && strings.EqualFold(text[start:start+2], "5B"):
-			start += 2 // %5B: URL-encoded "["
-			sep = true
-		case isJSONEscape(text, start):
-			start++
-			sep = true
+	for _, loc := range ipv6EncodedCandidate.FindAllStringIndex(text, -1) {
+		enc := text[loc[0]:loc[1]]
+		// Left context for the boundary checks, extended over a run of
+		// backslashes so escape parity is judged on the whole run.
+		ctx := max(loc[0]-encodedContext, 0)
+		for ctx > 0 && text[ctx-1] == '\\' {
+			ctx--
 		}
-		// One leading encoded colon is a separator ("ip%3A2001%3Adb8..."),
-		// two may start an address.
-		if hasEncodedColon(text[start:end]) && !hasEncodedColon(text[start+3:end]) {
-			start += 3
-			sep = true
-		}
-		for end > start && text[end-1] == '.' {
-			end--
-		}
-		if !sep && isWordByte(text, start-1) && !isJSONEscape(text, start-1) || isWordByte(text, end) {
+		pre := loc[0] - ctx
+		dec := colonDecoder.Replace(enc)
+		ds, de, ok := matchIPv6(text[ctx:loc[0]]+dec+text[loc[1]:min(loc[1]+1, len(text))], pre, pre+len(dec))
+		if !ok {
 			continue
 		}
-		addr, ok := parseIPv6(colonDecoder.Replace(text[start:end]))
-		if !ok && end-start > 3 && hasEncodedColon(text[end-3:end]) && (end-start < 6 || !hasEncodedColon(text[end-6:end-3])) {
-			end -= 3 // trailing separator colon
-			addr, ok = parseIPv6(colonDecoder.Replace(text[start:end]))
-		}
-		if !ok || keepIPv6(addr) {
-			continue
-		}
+		start, end := loc[0]+encodedOffset(enc, ds-pre), loc[0]+encodedOffset(enc, de-pre)
 		b.WriteString(text[last:start])
 		b.WriteString("[REDACTED_IP]")
 		last = end
@@ -512,6 +546,19 @@ func redactIPv6Encoded(text string) string {
 	}
 	b.WriteString(text[last:])
 	return b.String()
+}
+
+// encodedOffset maps an offset in the %3A-decoded form of enc back to enc.
+func encodedOffset(enc string, decoded int) int {
+	i := 0
+	for ; decoded > 0 && i < len(enc); decoded-- {
+		if hasEncodedColon(enc[i:]) {
+			i += 3
+		} else {
+			i++
+		}
+	}
+	return i
 }
 
 func hasEncodedColon(s string) bool {
