@@ -2,7 +2,9 @@ package safety
 
 import (
 	"net"
+	"net/netip"
 	"regexp"
+	"strings"
 )
 
 // PIIFilter detects and redacts personally identifiable information.
@@ -15,6 +17,8 @@ type piiPattern struct {
 	re      *regexp.Regexp
 	replace string
 	filter  func(match string) bool // optional: return true to KEEP the match (skip redaction)
+	// replaceFn, when set, takes over redaction for this pattern (re/filter/replace are unused).
+	replaceFn func(text string) string
 }
 
 // privateIPNets are RFC 1918 private ranges + localhost — these are infrastructure
@@ -76,6 +80,12 @@ func NewPIIFilter() *PIIFilter {
 				re:      regexp.MustCompile(`\b\d{4}[- ]?\d{6}[- ]?\d{5}\b`),
 				replace: "[REDACTED_CC]",
 				filter:  func(match string) bool { return !luhnValid(match) },
+			},
+			{
+				// Must run before ipv4 so IPv4-mapped addresses (::ffff:1.2.3.4)
+				// are redacted whole instead of leaving an "::ffff:" prefix.
+				name:      "ipv6",
+				replaceFn: redactIPv6,
 			},
 			{
 				name: "ipv4",
@@ -170,6 +180,9 @@ func luhnValid(s string) bool {
 // replaceFiltered applies a PII pattern, respecting the optional filter function.
 // If filter returns true for a match, that match is preserved (not redacted).
 func replaceFiltered(text string, p piiPattern) string {
+	if p.replaceFn != nil {
+		return p.replaceFn(text)
+	}
 	if p.filter == nil {
 		return p.re.ReplaceAllString(text, p.replace)
 	}
@@ -179,4 +192,74 @@ func replaceFiltered(text string, p piiPattern) string {
 		}
 		return p.replace
 	})
+}
+
+// ipv6Candidate loosely matches runs of hex digits, colons and dots containing
+// at least two colons, with an optional zone id. It over-matches on purpose
+// (timestamps, MACs); candidates are validated with netip.ParseAddr.
+var ipv6Candidate = regexp.MustCompile(`[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?`)
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// isInfraIPv6 reports whether addr is loopback, unspecified, link-local or
+// unique-local (the IPv6 analogues of the private IPv4 ranges kept by ipv4).
+// IPv4-mapped addresses defer to the IPv4 private-range check.
+func isInfraIPv6(addr netip.Addr) bool {
+	if addr.Is4In6() {
+		return isPrivateIP(addr.Unmap().String())
+	}
+	return addr.IsLoopback() || addr.IsUnspecified() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
+}
+
+// redactIPv6 replaces public IPv6 addresses in text with [REDACTED_IP].
+// Candidates are found with a loose regex and validated by netip so that
+// timestamps, MAC addresses, decimals and "pkg::name" tokens are left alone.
+func redactIPv6(text string) string {
+	locs := ipv6Candidate.FindAllStringIndex(text, -1)
+	if locs == nil {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		// Reject candidates glued to identifier characters (e.g. std::vector).
+		singleLead := strings.HasPrefix(text[start:end], ":") && !strings.HasPrefix(text[start:end], "::")
+		if start > 0 && isWordByte(text[start-1]) && !singleLead {
+			continue
+		}
+		if end < len(text) && isWordByte(text[end]) {
+			continue
+		}
+		cand := text[start:end]
+		// Trim sentence punctuation / a stray single leading colon ("addr:2001:db8::1").
+		lead := 0
+		if strings.HasPrefix(cand, ":") && !strings.HasPrefix(cand, "::") {
+			lead = 1
+		}
+		core := strings.TrimRight(cand[lead:], ".:")
+		// A trailing "::" is legal ("2001:db8::"); retry untrimmed when trimming broke it.
+		addr, err := netip.ParseAddr(core)
+		if err != nil {
+			addr, err = netip.ParseAddr(cand[lead:])
+			if err != nil {
+				continue
+			}
+			core = cand[lead:]
+		}
+		if !addr.Is6() || isInfraIPv6(addr) {
+			continue
+		}
+		b.WriteString(text[last : start+lead])
+		b.WriteString("[REDACTED_IP]")
+		last = start + lead + len(core)
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
 }

@@ -252,3 +252,59 @@ func TestPIIFilter_WithoutKeepsOtherPatterns(t *testing.T) {
 		t.Error("Without must not modify the original filter")
 	}
 }
+
+func TestPIIFilter_IPv6(t *testing.T) {
+	f := NewPIIFilter()
+	const m = "[REDACTED_IP]"
+	cases := []struct{ name, in, want string }{
+		{"full", "clientIP=2409:4081:9e8a:b2c1:1234:5678:9abc:a64c ok", "clientIP=" + m + " ok"},
+		{"compressed", "from 2001:db8::1 end", "from " + m + " end"},
+		{"compressed trailing ::", "net 2001:db8:: x", "net " + m + " x"},
+		{"compressed leading ::", "peer ::2001:db8 x", "peer " + m + " x"},
+		{"ipv4-mapped public", "addr ::ffff:8.8.8.8 x", "addr " + m + " x"},
+		{"ipv4-mapped private kept", "addr ::ffff:10.0.0.1 x", "addr ::ffff:10.0.0.1 x"},
+		{"zone id", "addr 2001:db8::1%eth0 x", "addr " + m + " x"},
+		{"bracketed with port", "dial [2001:db8::1]:8080", "dial [" + m + "]:8080"},
+		{"trailing period", "from 2001:db8::1.", "from " + m + "."},
+		{"key colon prefix", "addr:2001:db8::1 x", "addr:" + m + " x"},
+		{"xff v6 then v4", "xff=2409:4081:9e8a:b2c1:1234:5678:9abc:a64c, 172.70.240.78", "xff=" + m + ", " + m},
+		{"xff v4 then v6", "xff=203.0.113.5, 2001:db8::1", "xff=" + m + ", " + m},
+		{"xff v6 then private v4", "xff=2001:db8::1, 10.0.0.5", "xff=" + m + ", 10.0.0.5"},
+		{"two v6", "a=2001:db8::1 b=2001:db8::2", "a=" + m + " b=" + m},
+		{"loopback kept", "bind ::1 x", "bind ::1 x"},
+		{"unspecified kept", "bind :: x", "bind :: x"},
+		{"link-local kept", "if fe80::1%eth0 x", "if fe80::1%eth0 x"},
+		{"ula kept", "svc fd00:1234::5 x", "svc fd00:1234::5 x"},
+		// negatives: hex-colon lookalikes that are not IPs
+		{"time", "at 10:07:09 done", "at 10:07:09 done"},
+		{"time with millis", "at 10:07:09.123 done", "at 10:07:09.123 done"},
+		{"iso timestamp", "ts=2026-12-04T10:07:09.123Z", "ts=2026-12-04T10:07:09.123Z"},
+		{"mac", "mac aa:bb:cc:dd:ee:ff x", "mac aa:bb:cc:dd:ee:ff x"},
+		{"go duration", "took 1h2m3.5s", "took 1h2m3.5s"},
+		{"mm:ss.ms latency", "latency 12:34.567 x", "latency 12:34.567 x"},
+		{"decimal 8.421", "value 8.421", "value 8.421"},
+		{"decimal 0.123", "ratio 0.123", "ratio 0.123"},
+		{"uuid", "id 123e4567-e89b-12d3-a456-426614174000", "id 123e4567-e89b-12d3-a456-426614174000"},
+		{"cpp scope", "std::vector failed", "std::vector failed"},
+		{"go scope", "Foo::bar", "Foo::bar"},
+		{"host:port", "dial db:5432", "dial db:5432"},
+		{"empty", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := f.Redact(tc.in); got != tc.want {
+				t.Errorf("Redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPIIFilter_IPv6_WithoutAndCount(t *testing.T) {
+	in := "ip 2001:db8::1"
+	if got := NewPIIFilter().Without("ipv6").Redact(in); got != in {
+		t.Errorf("Without(ipv6) should keep address, got %q", got)
+	}
+	if _, n := NewPIIFilter().RedactWithCount(in); n != 1 {
+		t.Errorf("count = %d, want 1", n)
+	}
+}

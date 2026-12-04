@@ -584,7 +584,7 @@ func registerCloudflareTools(s *server.MCPServer, src *cloudflare.Source, h *mcp
 	handlers := src.Handlers()
 
 	if h.pii != nil {
-		h.setToolPII("query_cloudflare", h.pii.Without("ipv4"))
+		h.setToolPII("query_cloudflare", h.pii.Without("ipv4", "ipv6"))
 	}
 
 	s.AddTool(
