@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -448,9 +450,9 @@ func TestMcpHandler_ShrinksKnownTypeToValidJSON(t *testing.T) {
 func TestMcpHandler_ToolPIIOverride(t *testing.T) {
 	logger := slog.Default()
 	h := &mcpHandlers{pii: safety.NewPIIFilter(), audit: audit.New(logger), logger: logger}
-	h.setToolPII("query_cloudflare", h.pii.Without("ipv4"))
+	h.setToolPII("query_cloudflare", cloudflarePII(h.pii))
 	handler := h.wrap(func(ctx context.Context, args map[string]any) (any, error) {
-		return map[string]string{"ip": "8.8.8.8", "email": "john@example.com"}, nil
+		return map[string]string{"ip": "8.8.8.8", "ip6": "2001:db8::1", "email": "john@example.com"}, nil
 	})
 	call := func(name string) string {
 		req := mcp.CallToolRequest{}
@@ -463,11 +465,52 @@ func TestMcpHandler_ToolPIIOverride(t *testing.T) {
 	}
 
 	cf := call("query_cloudflare")
-	if !strings.Contains(cf, "8.8.8.8") || strings.Contains(cf, "john@example.com") {
-		t.Errorf("query_cloudflare: want IP kept and email redacted, got %s", cf)
+	if !strings.Contains(cf, "8.8.8.8") || !strings.Contains(cf, "2001:db8::1") || strings.Contains(cf, "john@example.com") {
+		t.Errorf("query_cloudflare: want IPs kept and email redacted, got %s", cf)
 	}
 	other := call("query_logs")
-	if strings.Contains(other, "8.8.8.8") {
-		t.Errorf("query_logs: want IP redacted, got %s", other)
+	if strings.Contains(other, "8.8.8.8") || strings.Contains(other, "2001:db8::1") {
+		t.Errorf("query_logs: want IPs redacted, got %s", other)
+	}
+}
+
+// Upstream errors can echo a log line; the error reply and LokiLens's own
+// logs must be redacted like a normal result.
+func TestMcpHandler_ErrorTextRedacted(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	h := &mcpHandlers{pii: safety.NewPIIFilter(), audit: audit.New(logger), logger: logger}
+	h.setToolPII("query_cloudflare", cloudflarePII(h.pii))
+	handler := h.wrap(func(ctx context.Context, args map[string]any) (any, error) {
+		return nil, errors.New(`loki: parse error near "client_ip=203.0.113.5 ip6=2001:db8::1 user=john@example.com"`)
+	})
+	call := func(name string) *mcp.CallToolResult {
+		req := mcp.CallToolRequest{}
+		req.Params.Name = name
+		result, err := handler(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return result
+	}
+
+	res := call("query_logs")
+	text := res.Content[0].(mcp.TextContent).Text
+	if !res.IsError || !strings.HasPrefix(text, "Error: loki: parse error") {
+		t.Fatalf("want an error result, got %+v", res)
+	}
+	for _, leak := range []string{"203.0.113.5", "2001:db8::1", "john@example.com"} {
+		if strings.Contains(text, leak) {
+			t.Errorf("error reply leaks %s: %s", leak, text)
+		}
+		if strings.Contains(logs.String(), leak) {
+			t.Errorf("own logs leak %s: %s", leak, logs.String())
+		}
+	}
+
+	// The per-tool filter applies to errors too.
+	cf := call("query_cloudflare").Content[0].(mcp.TextContent).Text
+	if !strings.Contains(cf, "203.0.113.5") || strings.Contains(cf, "john@example.com") {
+		t.Errorf("query_cloudflare error: want IP kept and email redacted, got %s", cf)
 	}
 }

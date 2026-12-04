@@ -5,6 +5,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -211,15 +212,18 @@ func (h *mcpHandlers) wrap(fn handlerFunc) server.ToolHandlerFunc {
 		durationMS := time.Since(start).Milliseconds()
 
 		if err != nil {
-			h.logger.Warn("tool call failed", "tool", toolName, "error", err)
+			// Upstream errors can echo log lines, so they get the same
+			// redaction as results, in the reply and in LokiLens's own logs.
+			errText := h.redactText(toolName, err.Error())
+			h.logger.Warn("tool call failed", "tool", toolName, "error", errText)
 			if h.audit != nil {
-				h.audit.ToolFailed(toolName, durationMS, err)
+				h.audit.ToolFailed(toolName, durationMS, errors.New(errText))
 			}
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{
 					mcp.TextContent{
 						Type: mcp.ContentTypeText,
-						Text: fmt.Sprintf("Error: %s", err.Error()),
+						Text: fmt.Sprintf("Error: %s", errText),
 					},
 				},
 				IsError: true,
@@ -354,7 +358,11 @@ func (h *mcpHandlers) marshalAndRedact(toolName string, result any) (string, err
 	if err != nil {
 		return "", fmt.Errorf("marshaling result: %w", err)
 	}
-	text := string(data)
+	return h.redactText(toolName, string(data)), nil
+}
+
+// redactText applies the tool's PII filter (or the default one) to text.
+func (h *mcpHandlers) redactText(toolName, text string) string {
 	pii := h.pii
 	if f, ok := h.piiByTool[toolName]; ok {
 		pii = f
@@ -369,7 +377,7 @@ func (h *mcpHandlers) marshalAndRedact(toolName string, result any) (string, err
 		}
 		text = redacted
 	}
-	return text, nil
+	return text
 }
 
 // oversizedFallbackJSON returns a small, valid JSON payload for the last-resort
@@ -580,11 +588,17 @@ func registerTempoTools(s *server.MCPServer, src *tempo.Source, h *mcpHandlers) 
 	h.logger.Info("registered Tempo MCP tools", "count", 4)
 }
 
+// cloudflarePII keeps client IPs (v4 and v6) in Cloudflare results, where they
+// are the subject of WAF and traffic investigations; other PII stays redacted.
+func cloudflarePII(f *safety.PIIFilter) *safety.PIIFilter {
+	return f.Without("ipv4", "ipv6")
+}
+
 func registerCloudflareTools(s *server.MCPServer, src *cloudflare.Source, h *mcpHandlers) {
 	handlers := src.Handlers()
 
 	if h.pii != nil {
-		h.setToolPII("query_cloudflare", h.pii.Without("ipv4"))
+		h.setToolPII("query_cloudflare", cloudflarePII(h.pii))
 	}
 
 	s.AddTool(
