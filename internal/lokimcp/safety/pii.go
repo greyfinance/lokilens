@@ -204,9 +204,18 @@ var ipv6Candidate = regexp.MustCompile(`[0-9A-Fa-f.:]*:[0-9A-Fa-f.:]*:[0-9A-Fa-f
 // (::ffff:a.b.c.d), bracketed ([addr]:port, brackets included in the
 // replacement) and zone IDs (fe80::1%eth0).
 //
-// Kept as-is, mirroring isPrivateIP for IPv4: loopback (::1), unspecified (::),
-// unique-local fc00::/7, link-local fe80::/10, and IPv4-mapped addresses whose
-// IPv4 part is private.
+// Only routable client space is redacted: global unicast 2000::/3, plus
+// IPv4-mapped (::ffff:a.b.c.d) and NAT64 (64:ff9b::/96) addresses whose
+// embedded IPv4 is public. Everything else is left alone, mirroring isPrivateIP
+// for IPv4: loopback (::1), unspecified (::, so ":::8080" listen addresses),
+// unique-local fc00::/7, link-local fe80::/10, multicast ff00::/8, private
+// mapped IPv4, and short tokens that merely look like addresses (5::dec,
+// 10::20, ab12::).
+//
+// Known gaps, deliberately not changed: an unbracketed port is swallowed with
+// the address ("dial tcp 2a02:c7f::1:443: connect" becomes
+// "[REDACTED_IP]: connect"); reverse-DNS nibble names (1.0.0.0...ip6.arpa) and
+// un-colonised 32-hex forms are not detected.
 //
 // False-positive guards: the candidate must parse as an IPv6 address, must not
 // be glued to an identifier (std::string, Foo::bar), must contain a decimal
@@ -230,18 +239,17 @@ func redactIPv6Plain(text string) string {
 	var b strings.Builder
 	last := 0
 	for _, loc := range locs {
-		start, end, ok := matchIPv6(text, loc[0], loc[1])
-		if !ok {
-			continue
+		for _, sp := range matchIPv6(text, loc[0], loc[1]) {
+			start, end := sp.start, sp.end
+			// Bracketed form: replace "[addr]" as a whole.
+			if start > 0 && text[start-1] == '[' && end < len(text) && text[end] == ']' {
+				start--
+				end++
+			}
+			b.WriteString(text[last:start])
+			b.WriteString("[REDACTED_IP]")
+			last = end
 		}
-		// Bracketed form: replace "[addr]" as a whole.
-		if start > 0 && text[start-1] == '[' && end < len(text) && text[end] == ']' {
-			start--
-			end++
-		}
-		b.WriteString(text[last:start])
-		b.WriteString("[REDACTED_IP]")
-		last = end
 	}
 	if last == 0 {
 		return text
@@ -254,29 +262,100 @@ func redactIPv6Plain(text string) string {
 type ipv6Verdict int
 
 const (
-	ipv6None   ipv6Verdict = iota // not an address
+	ipv6None   ipv6Verdict = iota // not an address, or not routable client space
 	ipv6Keep                      // an infrastructure address: leave it alone
-	ipv6Redact                    // a public address
+	ipv6Redact                    // a routable address
 )
 
 // maxLabelSkips bounds how many "label:" prefixes matchIPv6 tries to drop, so
 // a long colon-separated run (a fingerprint, a byte dump) stays linear.
 const maxLabelSkips = 8
 
-// matchIPv6 narrows a candidate run to the public IPv6 address it holds, if any.
-func matchIPv6(text string, start, end int) (int, int, bool) {
+// ipv6Span is a byte range of text holding one address to redact.
+type ipv6Span struct{ start, end int }
+
+// matchIPv6 narrows a candidate run to the routable IPv6 addresses it holds.
+func matchIPv6(text string, start, end int) []ipv6Span {
 	s, e, v := matchIPv6At(text, start, end, false)
+	switch v {
+	case ipv6Redact:
+		return []ipv6Span{{s, e}}
+	case ipv6Keep:
+		return nil
+	}
+	// "user_2a02:c7f::1", "0x2a02:...", "abc2001:db8::1": the address is glued
+	// to a word, or its first group has more than four characters. Its first
+	// hextet is the trailing hex run of that group.
+	if c := strings.IndexByte(text[start:end], ':'); c > 0 {
+		c += start
+		_, ok := leftBoundary(text, start, end)
+		if !ok || c-start > 4 {
+			for l := min(c-start, 4); l >= 1; l-- {
+				if !allHex(text[c-l : c]) {
+					break
+				}
+				if s, e, v := matchIPv6At(text, c-l, end, true); v == ipv6Redact {
+					return []ipv6Span{{s, e}}
+				}
+			}
+		}
+	}
 	// "src:2001:db8::1", "added:2001:db8:0:0:0:0:0:1": a key that ends in hex
 	// letters is glued to the address by its colon. Retry after each single
-	// colon; an address that was recognised and kept is never re-split.
-	for i, tries := start+1, 0; v == ipv6None && i < end-1 && tries < maxLabelSkips; i++ {
+	// colon; an address that was recognised and kept is never re-split. The
+	// text left of the colon may itself be an address ("2001:db8::1:2001:db8::2").
+	for i, tries := start+1, 0; i < end-1 && tries < maxLabelSkips; i++ {
 		if text[i] != ':' || text[i-1] == ':' || text[i+1] == ':' {
 			continue
 		}
 		tries++
-		s, e, v = matchIPv6At(text, i+1, end, true)
+		s, e, v := matchIPv6At(text, i+1, end, true)
+		switch v {
+		case ipv6Keep:
+			return nil
+		case ipv6Redact:
+			if hs, he, hv := matchIPv6At(text, start, i, false); hv == ipv6Redact {
+				return []ipv6Span{{hs, he}, {s, e}}
+			}
+			return []ipv6Span{{s, e}}
+		}
 	}
-	return s, e, v == ipv6Redact
+	return nil
+}
+
+func allHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// trimZone ends a candidate before a percent-escape that the loose zone
+// pattern swallowed ("1%26user%3Dbob"). A zone separator is "%" or "%25"; a
+// zone that starts with two hex digits other than "25" is really an escape.
+func trimZone(text string, start, end int) int {
+	i := strings.IndexByte(text[start:end], '%')
+	if i < 0 {
+		return end
+	}
+	i += start
+	from := i
+	if i+3 <= end && isHexByte(text[i+1]) && isHexByte(text[i+2]) {
+		if text[i+1] != '2' || text[i+2] != '5' {
+			return i
+		}
+		from = i + 3 // "%25": an encoded zone separator
+	} else {
+		from = i + 1
+	}
+	for j := from; j+3 <= end; j++ {
+		if text[j] == '%' && isHexByte(text[j+1]) && isHexByte(text[j+2]) {
+			return j
+		}
+	}
+	return end
 }
 
 // matchIPv6At checks text[start:end] for one address starting at (or just
@@ -293,6 +372,7 @@ func matchIPv6At(text string, start, end int, sep bool) (int, int, ipv6Verdict) 
 	if end-start > 3 && strings.EqualFold(text[end-3:end], "%5D") {
 		end -= 3
 	}
+	end = trimZone(text, start, end)
 	// A single leading colon is a separator ("addr:2001:db8::1", "addr:::1"),
 	// not part of the address; "::" may start one.
 	if c := text[start:end]; strings.HasPrefix(c, ":") && (!strings.HasPrefix(c, "::") || strings.HasPrefix(c, ":::")) {
@@ -327,13 +407,14 @@ func matchIPv6At(text string, start, end int, sep bool) (int, int, ipv6Verdict) 
 			}
 		}
 	}
-	switch {
-	case !ok:
+	if !ok {
 		return 0, 0, ipv6None
-	case keepIPv6(addr):
-		return start, end, ipv6Keep
 	}
-	return start, end, ipv6Redact
+	v := classifyIPv6(addr)
+	if v == ipv6None {
+		return 0, 0, ipv6None
+	}
+	return start, end, v
 }
 
 func parseIPv6(s string) (netip.Addr, bool) {
@@ -371,12 +452,35 @@ func looksLikeMAC(s string) bool {
 	return true
 }
 
-// keepIPv6 mirrors isPrivateIP: infrastructure addresses stay visible.
-func keepIPv6(addr netip.Addr) bool {
-	if addr.Is4In6() {
-		return isPrivateIP(addr.Unmap().String())
+// nat64Prefix is the well-known NAT64 prefix 64:ff9b::/96.
+var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// globalUnicast is 2000::/3, the only IPv6 space allocated to clients.
+var globalUnicast = netip.MustParsePrefix("2000::/3")
+
+// classifyIPv6 decides what to do with a parsed address: redact routable client
+// space, keep infrastructure addresses (like private IPv4), and ignore the rest.
+func classifyIPv6(addr netip.Addr) ipv6Verdict {
+	addr = addr.WithZone("")
+	switch {
+	case addr.Is4In6():
+		return classifyEmbeddedV4(addr.Unmap())
+	case nat64Prefix.Contains(addr):
+		b := addr.As16()
+		return classifyEmbeddedV4(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+	case globalUnicast.Contains(addr):
+		return ipv6Redact
+	case addr.IsLoopback() || addr.IsUnspecified() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsMulticast():
+		return ipv6Keep
 	}
-	return addr.IsLoopback() || addr.IsUnspecified() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+	return ipv6None
+}
+
+func classifyEmbeddedV4(v4 netip.Addr) ipv6Verdict {
+	if isPrivateIP(v4.String()) {
+		return ipv6Keep
+	}
+	return ipv6Redact
 }
 
 func isWordByte(text string, i int) bool {
@@ -506,9 +610,10 @@ func isHex4(s string) bool {
 
 // ipv6EncodedCandidate finds address-like runs with at least one URL-encoded
 // colon ("2001%3Adb8%3A%3A1"), as in query strings and encoded log fields.
-var ipv6EncodedCandidate = regexp.MustCompile(`[0-9A-Fa-f.:]*(?:%3[Aa][0-9A-Fa-f.:]*)+`)
+// A doubled escape ("%253A", an address encoded twice) counts too.
+var ipv6EncodedCandidate = regexp.MustCompile(`[0-9A-Fa-f.:]*(?:%(?:25)?3[Aa][0-9A-Fa-f.:]*)+`)
 
-var colonDecoder = strings.NewReplacer("%3A", ":", "%3a", ":")
+var colonDecoder = strings.NewReplacer("%253A", ":", "%253a", ":", "%3A", ":", "%3a", ":")
 
 // encodedContext is how far left of a candidate leftBoundary looks.
 const encodedContext = 6
@@ -517,7 +622,8 @@ const encodedContext = 6
 // URL-encoded as %3A. Each candidate is decoded together with the few bytes
 // around it and handed to matchIPv6, so the rules are those of plain IPv6.
 func redactIPv6Encoded(text string) string {
-	if !strings.Contains(text, "%3A") && !strings.Contains(text, "%3a") {
+	if !strings.Contains(text, "%3A") && !strings.Contains(text, "%3a") &&
+		!strings.Contains(text, "%253A") && !strings.Contains(text, "%253a") {
 		return text
 	}
 	var b strings.Builder
@@ -532,14 +638,12 @@ func redactIPv6Encoded(text string) string {
 		}
 		pre := loc[0] - ctx
 		dec := colonDecoder.Replace(enc)
-		ds, de, ok := matchIPv6(text[ctx:loc[0]]+dec+text[loc[1]:min(loc[1]+1, len(text))], pre, pre+len(dec))
-		if !ok {
-			continue
+		for _, sp := range matchIPv6(text[ctx:loc[0]]+dec+text[loc[1]:min(loc[1]+1, len(text))], pre, pre+len(dec)) {
+			start, end := loc[0]+encodedOffset(enc, sp.start-pre), loc[0]+encodedOffset(enc, sp.end-pre)
+			b.WriteString(text[last:start])
+			b.WriteString("[REDACTED_IP]")
+			last = end
 		}
-		start, end := loc[0]+encodedOffset(enc, ds-pre), loc[0]+encodedOffset(enc, de-pre)
-		b.WriteString(text[last:start])
-		b.WriteString("[REDACTED_IP]")
-		last = end
 	}
 	if last == 0 {
 		return text
@@ -552,8 +656,8 @@ func redactIPv6Encoded(text string) string {
 func encodedOffset(enc string, decoded int) int {
 	i := 0
 	for ; decoded > 0 && i < len(enc); decoded-- {
-		if hasEncodedColon(enc[i:]) {
-			i += 3
+		if n := encodedColonLen(enc[i:]); n > 0 {
+			i += n
 		} else {
 			i++
 		}
@@ -561,6 +665,14 @@ func encodedOffset(enc string, decoded int) int {
 	return i
 }
 
-func hasEncodedColon(s string) bool {
-	return len(s) >= 3 && s[0] == '%' && s[1] == '3' && (s[2] == 'A' || s[2] == 'a')
+// encodedColonLen is the length of the encoded colon ("%3A" or "%253A", either
+// case) at the start of s, or 0.
+func encodedColonLen(s string) int {
+	if len(s) >= 5 && s[0] == '%' && s[1] == '2' && s[2] == '5' && s[3] == '3' && (s[4] == 'A' || s[4] == 'a') {
+		return 5
+	}
+	if len(s) >= 3 && s[0] == '%' && s[1] == '3' && (s[2] == 'A' || s[2] == 'a') {
+		return 3
+	}
+	return 0
 }

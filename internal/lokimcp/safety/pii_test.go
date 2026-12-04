@@ -347,6 +347,35 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"mm:ss.ms latency", "latency 12:34.567 total", "latency 12:34.567 total"},
 		{"decimal after colon", "p99:8.421 p50:0.123", "p99:8.421 p50:0.123"},
 		{"go duration", "took 1h2m3.5s", "took 1h2m3.5s"},
+
+		// Wildcard listen addresses and loopback with a port are not client IPs.
+		{"wildcard listen", "listening on :::8080", "listening on :::8080"},
+		{"netstat wildcard", "tcp6 0 0 :::9090 :::* LISTEN", "tcp6 0 0 :::9090 :::* LISTEN"},
+		{"star wildcard", "bind *:::443", "bind *:::443"},
+		{"java loopback port", "peer /0:0:0:0:0:0:0:1:8080", "peer /0:0:0:0:0:0:0:1:8080"},
+		// Short tokens with "::" are not addresses; only 2000::/3 is redacted.
+		{"sql cast", "SELECT 5::dec", "SELECT 5::dec"},
+		{"ratio double colon", "ratio 10::20", "ratio 10::20"},
+		{"kv double colon", "id=1234::5678", "id=1234::5678"},
+		{"hash prefix", "hash=ab12::", "hash=ab12::"},
+		{"hash pair", "e3b0::c442", "e3b0::c442"},
+		{"db one", "db::1", "db::1"},
+		{"multicast", "joined ff02::1", "joined ff02::1"},
+		{"nat64 private v4 kept", "64:ff9b::10.0.0.1", "64:ff9b::10.0.0.1"},
+		// A percent-escape after the address is not a zone.
+		{"escape after address", "ip=2a02:c7f::1%26user%3Dbob", "ip=[REDACTED_IP]%26user%3Dbob"},
+		{"space escape after address", "ip=2a02:c7f::1%20next-word here", "ip=[REDACTED_IP]%20next-word here"},
+		{"encoded zone then escape", "ip=2a02:c7f::1%25en0%26x", "ip=[REDACTED_IP]%26x"},
+		// Two addresses joined by one colon.
+		{"joined addresses", "2a02:c7f::1:2a02:c7f::2", "[REDACTED_IP]:[REDACTED_IP]"},
+		// Addresses glued to a word.
+		{"glued underscore", "user_2a02:c7f::1", "user_[REDACTED_IP]"},
+		{"glued 0x", "0x2a02:c7f::1", "0x[REDACTED_IP]"},
+		{"glued literal backslash n", `a\\n2a02:c7f::1`, `a\\n[REDACTED_IP]`},
+		{"glued hex word", "abc2a02:c7f::1", "abc[REDACTED_IP]"},
+		// Doubly encoded colons.
+		{"double-encoded colons", "ip=2a02%253Ac7f%253A%253A1", "ip=[REDACTED_IP]"},
+		{"double-encoded colons lowercase", "ip=2a02%253ac7f%253a%253a1&x", "ip=[REDACTED_IP]&x"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
