@@ -295,6 +295,10 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"two addresses", "2001:db8::1 -> 2001:db8::2", "[REDACTED_IP] -> [REDACTED_IP]"},
 		// A key ending in hex letters is glued to the address by its colon.
 		{"key ending in hex", "src:2001:db8::1 x", "src:[REDACTED_IP] x"},
+		{"xff v6 then public v4", "xff=2409:4081:9e8a:b2c1:1234:5678:9abc:a64c, 172.70.240.78", "xff=[REDACTED_IP], [REDACTED_IP]"},
+		{"xff public v4 then v6", "xff=203.0.113.5, 2001:db8::1", "xff=[REDACTED_IP], [REDACTED_IP]"},
+		{"xff v6 then private v4", "xff=2001:db8::1, 10.0.0.5", "xff=[REDACTED_IP], 10.0.0.5"},
+		{"xff json", `{"x_forwarded_for":"2001:db8::1, 203.0.113.5, 10.0.0.5"}`, `{"x_forwarded_for":"[REDACTED_IP], [REDACTED_IP], 10.0.0.5"}`},
 		{"key ending in hex, long", "remote:2001:db8::1 forwarded:2001:db8::2", "remote:[REDACTED_IP] forwarded:[REDACTED_IP]"},
 		{"all-hex key, full form", "added:2001:db8:0:0:0:0:0:1", "added:[REDACTED_IP]"},
 		{"url-encoded key ending in hex", "src%3A2001%3Adb8%3A%3A1", "src%3A[REDACTED_IP]"},
@@ -338,6 +342,11 @@ func TestPIIFilter_IPv6(t *testing.T) {
 		{"long fingerprint", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01", "fp AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01"},
 		{"hex key and clock", "feed:12:34:56", "feed:12:34:56"},
 		{"url-encoded clock after key", "time%3D10%3A20%3A30", "time%3D10%3A20%3A30"},
+		{"decimal 8.421", "value 8.421 ms", "value 8.421 ms"},
+		{"decimal 0.123", "ratio 0.123", "ratio 0.123"},
+		{"mm:ss.ms latency", "latency 12:34.567 total", "latency 12:34.567 total"},
+		{"decimal after colon", "p99:8.421 p50:0.123", "p99:8.421 p50:0.123"},
+		{"go duration", "took 1h2m3.5s", "took 1h2m3.5s"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
